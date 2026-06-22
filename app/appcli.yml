@@ -1,0 +1,279 @@
+#name: Auto CI
+#
+#on:
+#  push:
+#    branches: [ "main" ]
+#  pull_request:
+#    branches: [ "main" ]
+#  workflow_dispatch:
+#
+#jobs:
+#  get-flavors:
+#    runs-on: ubuntu-latest
+#    outputs:
+#      flavors: ${{ steps.extract.outputs.flavors }}
+#    steps:
+#      - name: Checkout code
+#        uses: actions/checkout@v4
+#        with:
+#          fetch-depth: 0
+#
+#      - name: Set up JDK 17
+#        uses: actions/setup-java@v4
+#        with:
+#          distribution: temurin
+#          java-version: 17
+#
+#      - name: Set up Node.js
+#        uses: actions/setup-node@v4
+#        with:
+#          node-version: '20'
+#
+#      - name: Install Firebase CLI
+#        run: |
+#          npm install -g firebase-tools
+#          which firebase
+#          firebase --version
+#
+#      - name: Setup gradle wrapper
+#        uses: gradle/actions/setup-gradle@v6
+#
+#      - name: Grant execute permission for gradlew
+#        run: chmod +x ./gradlew
+#
+#      - name: Fetch Remote Config
+#        env:
+#          PROJECT_ID: ${{ secrets.PROJECT_ID }}
+#          SA_KEY: ${{ secrets.FIREBASE_SA_KEY }}
+#        run: |
+#          ./gradlew fetchRemoteConfig \
+#            -PfirebaseProjectId="$PROJECT_ID" \
+#            -PbaseAccount="$SA_KEY"
+#
+#      - name: Upload remoteconfig.json as artifact
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: remote-config
+#          path: remoteconfig.json
+#
+#      - name: Decode Remote Flavors
+#        run: ./gradlew decodeRemoteFlavors
+#
+#      - name: Extract flavors as JSON array
+#        id: extract
+#        run: |
+#          set -euo pipefail
+#
+#          GRADLE_OUTPUT=$(./gradlew -q getFlavors --console=plain 2>&1 || true)
+#          echo "Gradle getFlavors output:"
+#          echo "$GRADLE_OUTPUT"
+#
+#          FLAVORS_RAW=$(echo "$GRADLE_OUTPUT" | grep '^FLAVORS_RESULT:' | sed 's/^FLAVORS_RESULT://' || true)
+#          echo "Raw flavors: [$FLAVORS_RAW]"
+#
+#          if [[ -z "$FLAVORS_RAW" ]]; then
+#            echo "ERROR: getFlavors returned nothing."
+#            exit 1
+#          fi
+#
+#          JSON=$(echo "$FLAVORS_RAW" \
+#            | sed 's/||/\n/g' \
+#            | grep -v '^$' \
+#            | jq -R . \
+#            | jq -s -c .)
+#
+#          echo "flavors=$JSON" >> $GITHUB_OUTPUT
+#          echo "Flavors JSON: $JSON"
+#
+#  build-and-upload:
+#    needs: get-flavors
+#    runs-on: ubuntu-latest
+#    strategy:
+#      matrix:
+#        flavor: ${{ fromJson(needs.get-flavors.outputs.flavors) }}
+#      fail-fast: false
+#
+#    steps:
+#      - name: Checkout code
+#        uses: actions/checkout@v4
+#        with:
+#          fetch-depth: 0
+#
+#      - name: Set up JDK 17
+#        uses: actions/setup-java@v4
+#        with:
+#          distribution: temurin
+#          java-version: 17
+#
+#      - name: Set up Node.js
+#        uses: actions/setup-node@v4
+#        with:
+#          node-version: '20'
+#
+#      - name: Install Firebase CLI
+#        run: |
+#          npm install -g firebase-tools
+#          which firebase
+#          firebase --version
+#
+#      - name: Setup gradle wrapper
+#        uses: gradle/actions/setup-gradle@v6
+#
+#      - name: Grant execute permission for gradlew
+#        run: chmod +x ./gradlew
+#
+#      - name: Check Java
+#        run: java --version
+#
+#      - name: Download remoteconfig.json from get-flavors job
+#        uses: actions/download-artifact@v4
+#        with:
+#          name: remote-config
+#          path: ${{ github.workspace }}
+#
+#      - name: Verify remoteconfig.json exists
+#        run: |
+#          ls -la remoteconfig.json
+#          echo "Found at: $(pwd)/remoteconfig.json"
+#
+#      - name: Decode Remote Flavors
+#        run: ./gradlew decodeRemoteFlavors
+#
+#      - name: Setup gcloud
+#        uses: google-github-actions/setup-gcloud@v2
+#        with:
+#          service_account_key: ${{ secrets.FIREBASE_SA_KEY }}
+#
+#      - name: Prepare flavor ${{ matrix.flavor }}
+#        run: |
+#          FLAVOR="${{ matrix.flavor }}"
+#          echo "----------------------------------------------"
+#          echo "-------------- PREPARE: $FLAVOR --------------"
+#          echo "----------------------------------------------"
+#          set -euo pipefail
+#
+#          ./gradlew createFolders          "-Pclient=$FLAVOR"
+#          ./gradlew deleteResourceFile     "-Pclient=$FLAVOR"
+#          ./gradlew fetchManifestFile      "-Pclient=$FLAVOR"
+#          ./gradlew fetchGoogleServices    "-Pclient=$FLAVOR"
+#
+#          if [[ ! -f "app/src/$FLAVOR/google-services.json" ]]; then
+#            echo "ERROR: fetchGoogleServices produced no file for $FLAVOR"
+#            exit 1
+#          fi
+#          echo "OK: app/src/$FLAVOR/google-services.json written"
+#
+#          ./gradlew fetchStringsFile       "-Pclient=$FLAVOR"
+#          ./gradlew updateGradleVersion    "-Pclient=$FLAVOR"
+#          ./gradlew generateClientGradle   "-Pclient=$FLAVOR"
+#          ./gradlew moveGoogleServicesFile "-Pclient=$FLAVOR"
+#
+#      - name: Build unsigned APK and AAB for ${{ matrix.flavor }}
+#        run: |
+#          echo "----------------------------------------------"
+#          echo "------- BUILD UNSIGNED APK & AAB -------------"
+#          echo "----------------------------------------------"
+#          set -euo pipefail
+#          FLAVOR="${{ matrix.flavor }}"
+#          ./gradlew "assemble${FLAVOR}Release" \
+#            -PversionCodes=${{ github.run_number }} \
+#            --stacktrace
+#          ./gradlew "bundle${FLAVOR}Release" \
+#            -PversionCodes=${{ github.run_number }} \
+#            --stacktrace
+#
+#      - name: Debug output paths
+#        run: |
+#          echo "---- APKs ----"
+#          find app/build/outputs/apk -name "*.apk" || true
+#          echo "---- AABs ----"
+#          find app/build/outputs/bundle -name "*.aab" || true
+#
+#      - name: Upload unsigned APK to GitHub Artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: apk-${{ matrix.flavor }}-unsigned
+#          path: app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk
+#          retention-days: 7
+#
+#      - name: Upload unsigned AAB to GitHub Artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: aab-${{ matrix.flavor }}-unsigned
+#          path: app/build/outputs/bundle/${{ matrix.flavor }}Release/*.aab
+#          retention-days: 7
+#
+#      - name: Decode Keystore
+#        run: |
+#          echo "${{ secrets.KEYSTORE_FILE }}" | base64 --decode > $GITHUB_WORKSPACE/keystore.jks
+#
+#      - name: Verify Keystore
+#        run: |
+#          keytool -list \
+#            -keystore $GITHUB_WORKSPACE/keystore.jks \
+#            -storepass "${{ secrets.STORE_PASSWORD }}" \
+#            -alias "${{ secrets.KEY_ALIAS }}"
+#
+#      - name: Build signed APK and AAB for ${{ matrix.flavor }}
+#        run: |
+#          echo "----------------------------------------------"
+#          echo "--------- BUILD SIGNED APK & AAB -------------"
+#          echo "----------------------------------------------"
+#          set -euo pipefail
+#          FLAVOR="${{ matrix.flavor }}"
+#          ./gradlew "assemble${FLAVOR}Release" \
+#            -Pandroid.injected.signing.store.file=$GITHUB_WORKSPACE/keystore.jks \
+#            -Pandroid.injected.signing.store.password=${{ secrets.STORE_PASSWORD }} \
+#            -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
+#            -Pandroid.injected.signing.key.password=${{ secrets.STORE_PASSWORD }} \
+#            -PversionCodes=${{ github.run_number }} \
+#            --stacktrace
+#          ./gradlew "bundle${FLAVOR}Release" \
+#            -Pandroid.injected.signing.store.file=$GITHUB_WORKSPACE/keystore.jks \
+#            -Pandroid.injected.signing.store.password=${{ secrets.STORE_PASSWORD }} \
+#            -Pandroid.injected.signing.key.alias=${{ secrets.KEY_ALIAS }} \
+#            -Pandroid.injected.signing.key.password=${{ secrets.STORE_PASSWORD }} \
+#            -PversionCodes=${{ github.run_number }} \
+#            --stacktrace
+#
+#      - name: Upload signed APK to GitHub Artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: apk-${{ matrix.flavor }}-signed
+#          path: app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk
+#          retention-days: 7
+#
+#      - name: Upload signed AAB to GitHub Artifacts
+#        uses: actions/upload-artifact@v4
+#        with:
+#          name: aab-${{ matrix.flavor }}-signed
+#          path: app/build/outputs/bundle/${{ matrix.flavor }}Release/*.aab
+#          retention-days: 7
+#
+#      - name: Resolve package name for ${{ matrix.flavor }}
+#        id: pkg
+#        run: |
+#          FLAVOR="${{ matrix.flavor }}"
+#          PACKAGE=$(python3 -c "
+#          import json
+#          data = json.load(open('templates/flavor-config.json'))
+#          flavor = next((f for f in data['flavors'] if f['appName'].replace(' ','') == '$FLAVOR'), None)
+#          print(flavor['applicationId'] if flavor else '')
+#          ")
+#          echo "packageName=$PACKAGE" >> $GITHUB_OUTPUT
+#          echo "Resolved package: $PACKAGE"
+#
+#      - name: Verify AAB exists before upload
+#        run: |
+#          AAB_PATH="app/build/outputs/bundle/${{ matrix.flavor }}Release"
+#          echo "Looking for AABs in: $AAB_PATH"
+#          find "$AAB_PATH" -name "*.aab" || echo "ERROR: No AAB found"
+#          ls -la "$AAB_PATH" || echo "ERROR: Directory not found"
+#
+#      - name: Upload ${{ matrix.flavor }} to Play Console (internal)
+#        run: |
+#          FLAVOR="${{ matrix.flavor }}"
+#          ./gradlew uploadToPlayStore \
+#            "-Pclient=$FLAVOR" \
+#            "-PversionCodes=${{ github.run_number }}" \
+#            "-PaabDir=${{ github.workspace }}/app/build/outputs/bundle/${FLAVOR}Release"
